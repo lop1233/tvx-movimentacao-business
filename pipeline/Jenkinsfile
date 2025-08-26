@@ -1,0 +1,178 @@
+@Library('jenkins-library') _
+
+pipeline {
+  agent any
+
+  tools {
+    maven 'maven_3-9-4'
+    jdk   'java-21-te'
+  }
+
+  options {
+    ansiColor('xterm')
+  }
+
+  environment {
+    APP = "tvx-movimentacao-business"
+    IAM_ROLE = credentials('CORE-BANK_N_PROD_IAM_ROLE_ARN')
+    AWS_DEFAULT_REGION = "sa-east-1"
+    AWS_ACCOUNT_ID = "987755342428"
+    IMAGE_TAG = "latest"
+    AWS_REGION_DYNAMO = 'sa-east-1'
+    SNYK_SCA_EXCLUDE_DIR = 'k8s,pipeline,pipeline-snyk'
+    SNYK_DIRECTORY_IAC = 'k8s'
+    SNYK_IAC_ENV_WORK = 'des'
+    MODIFIED_URL_JOB = "${JOB_URL}".replace("http://jenkinsaws.tihum.com/", "http://jenkinsaws.tihum.com:8080/")
+    MODIFIED_URL_BUILD = "${BUILD_URL}".replace("http://jenkinsaws.tihum.com/", "http://jenkinsaws.tihum.com:8080/")
+    PROJECT = "${APP}"
+  }
+
+  stages {
+    stage('Checking MVN and Java Version'){
+      steps{
+        sh 'mvn -version'
+        sh 'java -version'
+      }
+    }
+
+    stage('AWS Creds') {
+      steps {
+        script {
+          TEMP_ROLE = sh (
+            script: "aws sts assume-role --role-arn ${IAM_ROLE} --role-session-name AWSCreds",
+            returnStdout: true
+          ).trim()
+          TEMP_ROLE = readJSON text: "${TEMP_ROLE}"
+          TEMP_AWS_ACCESS_KEY_ID = TEMP_ROLE.Credentials.AccessKeyId
+          TEMP_AWS_SECRET_ACCESS_KEY = TEMP_ROLE.Credentials.SecretAccessKey
+          TEMP_AWS_SESSION_TOKEN = TEMP_ROLE.Credentials.SessionToken
+        }
+      }
+    }
+
+    stage("SonarQube analysis") {
+      when {
+        branch 'develop'
+      }
+      steps {
+        script {
+          def scannerHome = tool 'sonarscanner5';
+          withSonarQubeEnv('sonarqube-server') {
+            sh 'mvn clean verify sonar:sonar -Dsonar.projectKey=${APP} -Dsonar.projectName=${APP} -Pcoverage'
+          }
+        }
+      }
+    }
+
+    stage('Quality Gate') {
+      when {
+        branch 'develop'
+      }
+      steps {
+        waitForQualityGate abortPipeline: true
+      }
+    }
+
+    stage('Snyk Test SAST, SCA end IAC') {
+      steps {
+        script {
+          snykStageDes("approvers-list-snyk-banco")
+        }
+      }
+    }
+
+    stage('DES') {
+      when {
+        branch 'develop'
+      }
+
+      environment {
+        ENV = "des"
+        IMAGE_REPO_NAME = "${APP}-${ENV}"
+        ECR = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+        REPOSITORY_URI = "${ECR}/${IMAGE_REPO_NAME}"
+        NAMESPACE = "${APP}-${ENV}"
+        IMAGE_NAME = "${ECR}/${IMAGE_REPO_NAME}".toLowerCase()
+      }
+
+      steps {
+        script {
+          echo "Building Jar.."
+          sh (
+            script: "mvn clean package -e -P ${ENV} \
+            && mvn clean install -e -P ${ENV}",
+            returnStdout: true
+          ).trim()
+
+
+          echo "Capture the JAR file location def"
+          env.JAR_FILE = sh(
+                            script: 'find target -name "tvx-movimentacao-business*.jar" -not -name "*-info.jar"',
+                            returnStdout: true
+                          ).trim()
+
+          echo "Building and Push Docker Image.."
+          sh (
+            script: "AWS_ACCESS_KEY_ID=${TEMP_AWS_ACCESS_KEY_ID} AWS_SECRET_ACCESS_KEY=${TEMP_AWS_SECRET_ACCESS_KEY} AWS_SESSION_TOKEN=${TEMP_AWS_SESSION_TOKEN} \
+            aws ecr get-login-password --region ${AWS_DEFAULT_REGION} | docker login --username AWS --password-stdin ${ECR} \
+            && docker build -t ${REPOSITORY_URI}:${IMAGE_TAG} --build-arg JAR_FILE=${env.JAR_FILE} . \
+            && docker tag ${REPOSITORY_URI}:${IMAGE_TAG} ${REPOSITORY_URI}:v${BUILD_NUMBER} \
+            && docker push ${REPOSITORY_URI}:${IMAGE_TAG} \
+            && docker push ${REPOSITORY_URI}:v${BUILD_NUMBER}",
+            returnStdout: true,
+          ).trim()
+
+          SnykTestContainerDes("approvers-list-snyk-banco")
+
+          echo "Cleaning Build.."
+          sh (
+            script: "docker rmi ${REPOSITORY_URI}:v${BUILD_NUMBER}",
+            returnStdout: true,
+          ).trim()
+
+          echo "Preparing Kubernetes Manifests.."
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+            def result = alteraImagem.call(env.APP, "des", "${REPOSITORY_URI}:v${BUILD_NUMBER}", env.APP+"_des_"+"${BUILD_NUMBER}", "nprod", "${github_token}")
+            echo "Yaml Alterado: ${result}"
+          }
+
+          echo "Applying Kubernetes Manifests on Namespace ${NAMESPACE}.."
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+              def result = criaPR.callPRComMerge("${github_token}",env.APP+"_des_"+"${BUILD_NUMBER}", "nprod")
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      publishHTML([allowMissing: false,
+          alwaysLinkToLastBuild: true,
+          keepAll: false,
+          reportDir: 'results_analysis_snyk',
+          reportFiles: '*.html',
+          reportName: 'Snyk Reports',
+          reportTitles: '',
+          useWrapperFileDirectly: true]
+      )
+
+      script {
+        echo "Release finished do cleanup"
+        def filesToKeep = ['pipeline-snyk', 'results_analysis_snyk']
+        def workspaceFiles = sh(script: 'ls -A1', returnStdout: true).trim().split('\n')
+        workspaceFiles.each { file ->
+          if (!filesToKeep.contains(file)) {
+              sh "rm -rf ${file}"
+          }
+        }
+      }
+    }
+    success {
+      echo "Release Success"
+    }
+    failure {
+      echo "Release Failed"
+    }
+  }
+}

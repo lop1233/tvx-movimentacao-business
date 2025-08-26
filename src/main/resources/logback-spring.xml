@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration scan="true" scanPeriod="30 seconds">
+
+    <property name="LOG_PATH" value="logs"/>
+
+    <!-- Encoder JSON para logs estruturados (compatível com Elastic) -->
+    <appender name="console" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="net.logstash.logback.encoder.LoggingEventCompositeJsonEncoder">
+            <providers>
+                <timestamp>
+                    <fieldName>@timestamp</fieldName>
+                    <timeZone>America/Sao_Paulo</timeZone>
+                </timestamp>
+                <loggerName/>
+                <pattern>
+                    <pattern>
+                        {
+                        "level": "%level",
+                        "thread": "%thread",
+                        "message": "%message",
+                        "context": "%logger{36}",
+                        "trace_id": "%X{trace_id}",
+                        "span_id": "%X{span_id}",
+                        "exception": "%ex"
+                        }
+                    </pattern>
+                </pattern>
+                <mdc/> <!-- Permite logs com traceId, userId, etc... -->
+                <logLevel/>
+                <threadName/>
+            </providers>
+        </encoder>
+    </appender>
+
+    <!-- Rolling file para persistência local -->
+    <appender name="rollingFile" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_PATH}/app.log</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_PATH}/app.%d{yyyy-MM-dd}.log</fileNamePattern>
+            <maxHistory>7</maxHistory>
+        </rollingPolicy>
+        <encoder class="net.logstash.logback.encoder.LoggingEventCompositeJsonEncoder">
+            <providers>
+                <timestamp>
+                    <fieldName>@timestamp</fieldName>
+                    <timeZone>America/Sao_Paulo</timeZone>
+                </timestamp>
+                <loggerName/>
+                <pattern>
+                    <pattern>
+                        {
+                        "level": "%level",
+                        "thread": "%thread",
+                        "message": "%message",
+                        "context": "%logger{36}",
+                        "trace_id": "%X{trace_id}",
+                        "span_id": "%X{span_id}",
+                        "exception": "%ex"
+                        }
+                    </pattern>
+                </pattern>
+                <mdc/>
+                <logLevel/>
+                <threadName/>
+            </providers>
+        </encoder>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="console"/>
+        <appender-ref ref="rollingFile"/>
+    </root>
+</configuration>

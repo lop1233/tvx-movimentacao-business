@@ -1,0 +1,45 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317  # Recebe dados via gRPC
+      http:
+        endpoint: 0.0.0.0:4318  # Recebe dados via HTTP (Micrometer usa HTTP por padrão)
+
+processors:
+  resource:
+    attributes:
+      - key: service.name
+        value: tvx-movimentacao-business
+        action: insert
+
+  batch: {}  # Agrupa dados para exportação eficiente
+
+exporters:
+  logging:
+    loglevel: debug  # Exporta logs no console para debug local
+
+  otlp:
+    endpoint: jaeger:4317  # Exporta traces para o Jaeger local
+    tls:
+      insecure: true       # TLS desabilitado para ambiente local
+
+  prometheus:
+    endpoint: "0.0.0.0:8889"  # Expondo métricas Prometheus
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [resource, batch]
+      exporters: [logging, otlp]
+
+    metrics:
+      receivers: [otlp]
+      processors: [resource, batch]
+      exporters: [logging, prometheus]
+
+    logs:
+      receivers: [otlp]
+      processors: [resource, batch]
+      exporters: [logging]

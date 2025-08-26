@@ -1,0 +1,14 @@
+---
+openapi: "3.1.0"
+info:
+  title: "tvx-movimentacao-business"
+  version: "1.0.0-SNAPSHOT"
+servers:
+- url: "http://localhost:8080/tvx-movimentacao-business"
+  description: "Generated server url"
+tags:
+- name: "Movimentacao"
+  description: "API to handle with movimentacao"
+paths:
+components:
+  schemas:

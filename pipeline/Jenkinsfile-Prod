@@ -1,0 +1,446 @@
+@Library('jenkins-library') _
+
+pipeline {
+
+  agent any
+  tools {
+    maven 'maven_3-9-4'
+    jdk   'java-21-te'
+  }
+
+  options {
+      ansiColor('xterm')
+  }
+
+  environment {
+    AWS_DEFAULT_REGION = 'sa-east-1'
+    AWS_ACCOUNT_ID = '987755342428'
+    AWS_ACCOUNT_ID_PROD = '593523925263'
+    PROJECT = 'tvx-movimentacao-business'
+    REPO_ECR = "${PROJECT-$PROFILE}".toLowerCase()
+    ECR_BASE_URL = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+    ECR_BASE_URL_PROD = "${AWS_ACCOUNT_ID_PROD}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+    IMAGE_NAME = "${ECR_BASE_URL}/${PROJECT}".toLowerCase()
+    IMAGE_NAME_PROD = "${ECR_BASE_URL_PROD}/${PROJECT}".toLowerCase()
+    IAM_ROLE = credentials('CORE-BANK_N_PROD_IAM_ROLE_ARN')
+    IAM_ROLE_PROD = credentials('CORE-BANK_PROD_IAM_ROLE_ARN')
+    AWS_REGION_DYNAMO = 'sa-east-1' //Set the DynamoDB region for the SNYK stage here
+    SNYK_SCA_EXCLUDE_DIR = 'k8s,pipeline,pipeline-snyk' //Here define the directories that snyk test will not check in the sca scan
+    SNYK_DIRECTORY_IAC = 'k8s' //Set the Terraform and-or Kubernetes code directory for the IAC scan here
+    SNYK_IAC_ENV_WORK = 'tst' //set the iac code environment for the snyk iac test
+    MODIFIED_URL_JOB = "${JOB_URL}".replace("http://jenkinsaws.tihum.com/", "http://jenkinsaws.tihum.com:8080/") //Add port 8080 to the url jenkins
+    MODIFIED_URL_BUILD = "${BUILD_URL}".replace("http://jenkinsaws.tihum.com/", "http://jenkinsaws.tihum.com:8080/") //Add port 8080 to the url jenkins
+  }
+
+  stages {
+    stage('Colocar lock na branch') {
+      steps {
+        script {
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+            def branchName = env.BRANCH_NAME
+            sh """
+              python pipeline/branch-manager.py --token '${github_token}' --branch '${branchName}' --action 'lock'
+            """
+          }
+        }
+      }
+    }
+
+    stage('Clone repository artefatos nprod') {
+        steps {
+            script {
+                 withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+                     def result = atualizaArtefatos.call("${github_token}", "${WORKSPACE}", env.PROJECT)
+                     echo "Yaml Alterado: ${result}"
+                 }
+            }
+        }
+    }
+
+    stage('Modifica arquivo pom.xml') {
+      steps {
+        script {
+          // Extrair a versão do nome da branch
+          def branchName = env.BRANCH_NAME
+          if (branchName.contains('release-')) {
+            env.version = branchName.replaceAll(/release-/, '')
+          } else {
+            env.version = branchName.replaceAll(/release_/, '')
+          }
+          sh "mvn build-helper:parse-version versions:set -DnewVersion=${env.version} versions:commit"
+        }
+      }
+    }
+
+    stage('Snyk Test SAST, SCA end IAC') {
+      steps {
+        script {
+          snykStage("approvers-list-snyk-banco")
+        }
+      }
+    }
+
+    stage("Analise do SonarQube") {
+      steps {
+        script {
+          def scannerHome = tool 'sonarscanner5';
+          withSonarQubeEnv('sonarqube-server') {
+            sh 'mvn clean install sonar:sonar -Dsonar.projectKey=${PROJECT} -Dsonar.projectName=${PROJECT} -Pcoverage'
+          }
+        }
+      }
+    }
+
+    stage('Quality Gate') {
+      steps {
+        waitForQualityGate abortPipeline: true
+      }
+    }
+
+    stage('Testes Unitarios') {
+      steps {
+        sh 'mvn clean install -Pcoverage'
+      }
+    }
+
+    stage('Build Do JAR') {
+      steps {
+        script {
+          echo "Building Jar.."
+          sh(
+            script: "mvn clean package && mvn clean install",
+            returnStdout: true
+          ).trim()
+
+          echo "Capture the JAR file location def"
+          env.JAR_FILE = sh(
+            script: 'find target -name "${PROJECT}*.jar" -not -name "*-info.jar"',
+            returnStdout: true
+          ).trim()
+        }
+      }
+    }
+
+    stage('Build and Tag Docker Image') {
+      steps {
+        script {
+          // Extrair a versão do nome da branch
+          def branchName = env.BRANCH_NAME
+
+          // Comandos para fazer o build da imagem Docker, usando a versão extraída
+          sh "docker build --build-arg APP_BUILD_NUMBER=${env.version} --build-arg JAR_FILE=${env.JAR_FILE} -t ${IMAGE_NAME}:${env.version} ."
+          sh "docker tag ${IMAGE_NAME}:${env.version} ${IMAGE_NAME}-tst:${env.version}"
+          sh "docker tag ${IMAGE_NAME}:${env.version} ${IMAGE_NAME}-hml:${env.version}"
+        }
+      }
+    }
+
+    stage('Snyk Test Container') {
+      steps {
+        script {
+          SnykTestContainer("approvers-list-snyk-banco")
+        }
+      }
+    }
+
+    stage('Send to ECR') {
+      steps {
+        script {
+          // Extrair a versão do nome da branch
+          def branchName = env.BRANCH_NAME
+
+          withCredentials([
+            [
+              $class: 'AmazonWebServicesCredentialsBinding',
+              credentialsId: 'AWS_Cred_Jenkins_TF_corebank',
+              accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+              secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+            ]
+          ]) {
+            sh """
+            aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_BASE_URL
+            docker push ${IMAGE_NAME}-hml:${env.version}
+            docker push ${IMAGE_NAME}-tst:${env.version}
+
+            docker rmi ${IMAGE_NAME}-hml:${env.version} --force
+            docker rmi ${IMAGE_NAME}-tst:${env.version} --force
+            docker rmi ${IMAGE_NAME}:${env.version} --force
+            docker logout
+            """
+          }
+        }
+      }
+    }
+
+    stage('AWS Creds') {
+      steps {
+        script {
+          TEMP_ROLE = sh(
+            script: "aws sts assume-role --role-arn ${IAM_ROLE} --role-session-name AWSCreds",
+            returnStdout: true
+          ).trim()
+          TEMP_ROLE = readJSON text: "${TEMP_ROLE}"
+          TEMP_AWS_ACCESS_KEY_ID = TEMP_ROLE.Credentials.AccessKeyId
+          TEMP_AWS_SECRET_ACCESS_KEY = TEMP_ROLE.Credentials.SecretAccessKey
+          TEMP_AWS_SESSION_TOKEN = TEMP_ROLE.Credentials.SessionToken
+        }
+      }
+    }
+
+    stage('Atualizar Imagem no arquivo yaml de TST') {
+      steps {
+        script {
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+              def result = alteraImagem.call(env.PROJECT, "tst", "${IMAGE_NAME}-tst:${env.version}",env.PROJECT+"_tst_"+"${env.version}"+"_"+"${BUILD_NUMBER}", "nprod", "${github_token}")
+              echo "Yaml Alterado: ${result}"
+            }
+        }
+      }
+    }
+
+    stage('Atualizar repositório de artefatos de TST') {
+      steps {
+        script {
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+            def result = criaPR.callPRComMerge("${github_token}",env.PROJECT+"_tst_"+"${env.version}"+"_"+"${BUILD_NUMBER}", "nprod")
+            echo "Concatenated Result: ${result}"
+          }
+        }
+      }
+    }
+
+    stage('Teste Funcional Automatizado') {
+      steps {
+         script{
+            def jobParams = [
+                string(name: 'RELEASE', value: env.BRANCH_NAME)
+            ]
+            build job: 'Core-Bank - tvx-movimentacao-business-testes-automatizados-robot', parameters: jobParams, propagate: true
+          }
+      }
+    }
+
+    stage('Aprovação time QA para HML') {
+      steps {
+        script {
+          aprovacaoQA("approvers-list-qa")
+        }
+      }
+    }
+
+    stage('AWS Creds HML') {
+      steps {
+        script {
+          TEMP_ROLE = sh(
+            script: "aws sts assume-role --role-arn ${IAM_ROLE} --role-session-name AWSCreds",
+            returnStdout: true
+          ).trim()
+          TEMP_ROLE = readJSON text: "${TEMP_ROLE}"
+          TEMP_AWS_ACCESS_KEY_ID = TEMP_ROLE.Credentials.AccessKeyId
+          TEMP_AWS_SECRET_ACCESS_KEY = TEMP_ROLE.Credentials.SecretAccessKey
+          TEMP_AWS_SESSION_TOKEN = TEMP_ROLE.Credentials.SessionToken
+        }
+      }
+    }
+
+    stage('Atualizar Imagem no arquivo yaml de HML') {
+      steps {
+        script {
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+              def result = alteraImagem.call(env.PROJECT, "hml", "${IMAGE_NAME}-hml:${env.version}",env.PROJECT+"_hml_"+"${env.version}"+"_"+"${BUILD_NUMBER}", "nprod", "${github_token}")
+              echo "Yaml Alterado: ${result}"
+            }
+        }
+      }
+    }
+
+    stage('Atualizar repositório de artefatos de HML') {
+      steps {
+        script {
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+            def result = criaPR.callPRComMerge("${github_token}",env.PROJECT+"_hml_"+"${env.version}"+"_"+"${BUILD_NUMBER}", "nprod")
+            echo "Concatenated Result: ${result}"
+          }
+        }
+      }
+    }
+
+    stage('Aprovação time para PROD') {
+      steps {
+        script {
+          aprovacaoTechLead("approvers-list-snyk-banco")
+        }
+      }
+    }
+
+    stage('Aprovação time INFRA para PROD') {
+      steps {
+        script {
+          def userInput = input(
+            id: 'confirm',
+            submitter: 'bnalvs, jcdsilva',
+            message: 'Aprovado time INFRA para PROD?',
+            parameters: [
+              [$class: 'BooleanParameterDefinition', defaultValue: false, description: 'Selecione para continuar', name: 'APROVAR']
+            ]
+          )
+          if (!userInput) {
+              def jobParams = [
+                    string(name: 'PROJETO', value: env.PROJECT)
+                ]
+              def jobTestParams = [
+                    string(name: 'PROJETO', value: env.PROJECT),
+                    string(name: 'RELEASE', value: env.BRANCH_NAME)
+                ]
+                build job: 'VERSAO micro-servico-gerar-release-correcao', parameters: jobTestParams, propagate: true
+                build job: 'VERSAO testes-automatizados-gerar-branch-release-correcao', parameters: jobTestParams, propagate: true
+                error('Reprovado pela INFRA, ajustes devem ser realizados, uma nova release foi criada.')
+          }
+        }
+      }
+    }
+
+    stage('AWS Creds Prod') {
+      steps {
+        script {
+          TEMP_ROLE_PROD = sh(
+            script: "aws sts assume-role --role-arn ${IAM_ROLE_PROD} --role-session-name AWSCreds",
+            returnStdout: true
+          ).trim()
+          TEMP_ROLE_PROD = readJSON text: "${TEMP_ROLE_PROD}"
+          TEMP_AWS_ACCESS_KEY_ID_PROD = TEMP_ROLE_PROD.Credentials.AccessKeyId
+          TEMP_AWS_SECRET_ACCESS_KEY_PROD = TEMP_ROLE_PROD.Credentials.SecretAccessKey
+          TEMP_AWS_SESSION_TOKEN_PROD = TEMP_ROLE_PROD.Credentials.SessionToken
+        }
+      }
+    }
+
+    stage('Get ECR Image NPROD And Push To ECR PROD') {
+      steps {
+        script {
+          // Login no Nexus Docker Registry
+          withCredentials([
+            [
+              $class: 'AmazonWebServicesCredentialsBinding',
+              credentialsId: 'AWS_Cred_Jenkins_TF_corebank',
+              accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+              secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+            ]
+          ]) {
+            sh """
+            aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_BASE_URL
+            docker pull ${IMAGE_NAME}-hml:${env.version}
+            docker tag ${IMAGE_NAME}-hml:${env.version} ${IMAGE_NAME_PROD}-prod:${env.version}
+            docker logout
+            """
+          }
+
+          sh (
+            script: "AWS_ACCESS_KEY_ID=${TEMP_AWS_ACCESS_KEY_ID_PROD} AWS_SECRET_ACCESS_KEY=${TEMP_AWS_SECRET_ACCESS_KEY_PROD} AWS_SESSION_TOKEN=${TEMP_AWS_SESSION_TOKEN_PROD} \
+            aws ecr get-login-password --region ${AWS_DEFAULT_REGION} | docker login --username AWS --password-stdin ${ECR_BASE_URL_PROD} \
+            && docker push ${IMAGE_NAME_PROD}-prod:${env.version} \
+            && docker rmi ${IMAGE_NAME_PROD}-prod:${env.version} --force \
+            && docker rmi ${IMAGE_NAME}-hml:${env.version} --force",
+            returnStdout: true,
+          ).trim()
+        }
+      }
+    }
+
+    stage('Atualizar Imagem no arquivo yaml de PROD') {
+      steps {
+        script {
+          env.versaoProducaoRollback = recuperaImagem.call(env.PROJECT)
+          echo "Imagem atual caso necessite de rollback: ${versaoProducaoRollback}"
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+             def result = alteraImagem.call(env.PROJECT, "prod", "${IMAGE_NAME_PROD}-prod:${env.version}",env.PROJECT+"_"+"${env.version}"+"_"+"${BUILD_NUMBER}", "prod", "${github_token}")
+             echo "Yaml Alterado: ${result}"
+            }
+        }
+      }
+    }
+
+    stage('Atualizar repositório de artefatos de PROD') {
+      steps {
+        script {
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+            def result = criaPR.call("${github_token}",env.PROJECT+"_"+"${env.version}"+"_"+"${BUILD_NUMBER}", "prod")
+            echo "Concatenated Result: ${result}"
+          }
+        }
+      }
+    }
+
+    stage('Teste de Sanidade') {
+      steps {
+        script {
+          echo "Testes de Sanidade.."
+        }
+      }
+    }
+
+    stage('Aprovação Testes de Sanidade') {
+      steps {
+        script {
+          aprovacaoTesteSanidade("approvers-list-snyk-banco")
+        }
+      }
+    }
+
+    stage('Merge Branch In Master') {
+      steps {
+        script {
+          withCredentials([string(credentialsId: 'jenkins_github_token', variable: 'github_token')]) {
+            BRANCH_NAME = "${env.GIT_BRANCH}"
+            sh """
+              python pipeline/pull-request.py --token '${github_token}'
+            """
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      //This block publishes reports on the JOB home screen - Snyk Stage
+      publishHTML([allowMissing: false,
+          alwaysLinkToLastBuild: true,
+          keepAll: false,
+          reportDir: 'results_analysis_snyk',
+          reportFiles: '*.html',
+          reportName: 'Snyk Reports',
+          reportTitles: '',
+          useWrapperFileDirectly: true]
+      )
+
+      //Remove all workspace files and keep snyk directories
+      script {
+        echo "Release finished do cleanup"
+        def filesToKeep = ['pipeline-snyk', 'results_analysis_snyk']
+        def workspaceFiles = sh(script: 'ls -A1', returnStdout: true).trim().split('\n')
+        workspaceFiles.each { file ->
+          if (!filesToKeep.contains(file)) {
+              sh "rm -rf ${file}"
+          }
+        }
+      }
+    }
+    success {
+      echo "Release Success"
+    }
+    failure {
+      script {
+        def jobParams = [
+              string(name: 'PROJETO', value: env.PROJECT)
+          ]
+        def jobTestParams = [
+              string(name: 'PROJETO', value: env.PROJECT),
+              string(name: 'RELEASE', value: env.BRANCH_NAME)
+          ]
+          build job: 'VERSAO micro-servico-gerar-release-correcao', parameters: jobTestParams, propagate: true
+          build job: 'VERSAO testes-automatizados-gerar-branch-release-correcao', parameters: jobTestParams, propagate: true
+      }
+    }
+  }
+}
